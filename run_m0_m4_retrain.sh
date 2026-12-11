@@ -18,7 +18,11 @@ MIN_EPOCHS="${MIN_EPOCHS:-5}"
 PATIENCE="${PATIENCE:-4}"
 REL_DELTA="${REL_DELTA:-0.005}"
 PA_K_LIST="${PA_K_LIST:-20 50}"
-K_SELECT_METRIC="${K_SELECT_METRIC:-pa_f1}"
+EVAL_ONLY="${EVAL_ONLY:-0}"
+REUSE_CKPT="${REUSE_CKPT:-1}"
+THRESHOLD_MODE="${THRESHOLD_MODE:-val_calibrated}"
+K_SELECT_METRIC="${K_SELECT_METRIC:-unadj_f1}"
+UNIVAR_QUANTILE="${UNIVAR_QUANTILE:-99.0}"
 SWAT_PROCESSED_DIR="${SWAT_PROCESSED_DIR:-}"
 OUTPUT_DIR="${OUTPUT_DIR:-experiments_results/m0_m4_reviewer_eval}"
 
@@ -55,8 +59,11 @@ args=(
     --weight-decay "$WEIGHT_DECAY" --train-val-ratio "$TRAIN_VAL_RATIO"
     --min-epochs "$MIN_EPOCHS" --patience "$PATIENCE" --rel-delta "$REL_DELTA"
     --pa-k-list "${pa_cutoffs[@]}" --k-select-metric "$K_SELECT_METRIC"
+    --threshold-mode "$THRESHOLD_MODE" --univar-quantile "$UNIVAR_QUANTILE"
     --device "$DEVICE" --output-dir "$OUTPUT_DIR"
 )
+[[ "$EVAL_ONLY" == 1 ]] && args+=(--eval-only)
+[[ "$REUSE_CKPT" == 1 ]] && args+=(--reuse-ckpt)
 if [[ -n "$LR" ]]; then
     args+=(--lr "$LR")
 fi

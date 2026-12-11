@@ -18,7 +18,11 @@ if not defined MIN_EPOCHS set "MIN_EPOCHS=5"
 if not defined PATIENCE set "PATIENCE=4"
 if not defined REL_DELTA set "REL_DELTA=0.005"
 if not defined PA_K_LIST set "PA_K_LIST=20 50"
-if not defined K_SELECT_METRIC set "K_SELECT_METRIC=pa_f1"
+if not defined EVAL_ONLY set "EVAL_ONLY=0"
+if not defined REUSE_CKPT set "REUSE_CKPT=1"
+if not defined THRESHOLD_MODE set "THRESHOLD_MODE=val_calibrated"
+if not defined K_SELECT_METRIC set "K_SELECT_METRIC=unadj_f1"
+if not defined UNIVAR_QUANTILE set "UNIVAR_QUANTILE=99.0"
 if not defined SWAT_PROCESSED_DIR set "SWAT_PROCESSED_DIR="
 if not defined OUTPUT_DIR set "OUTPUT_DIR=experiments_results\m0_m4_reviewer_eval"
 
@@ -46,6 +50,9 @@ if errorlevel 1 (
     goto failed
 )
 
+set "CKPT_ARGS="
+if "!REUSE_CKPT!"=="1" set "CKPT_ARGS=--reuse-ckpt"
+if "!EVAL_ONLY!"=="1" set "CKPT_ARGS=!CKPT_ARGS! --eval-only"
 set "LR_ARG="
 if defined LR set "LR_ARG=--lr !LR!"
 set "SWAT_ARG="
@@ -58,6 +65,7 @@ rem The Python entry point checks CUDA availability before loading data or train
     --weight-decay !WEIGHT_DECAY! --train-val-ratio !TRAIN_VAL_RATIO! ^
     --min-epochs !MIN_EPOCHS! --patience !PATIENCE! --rel-delta !REL_DELTA! ^
     --pa-k-list !PA_K_LIST! --k-select-metric "!K_SELECT_METRIC!" ^
+    !CKPT_ARGS! --threshold-mode "!THRESHOLD_MODE!" --univar-quantile "!UNIVAR_QUANTILE!" ^
     --device "!DEVICE!" --output-dir "!OUTPUT_DIR!" !LR_ARG! !SWAT_ARG! %*
 if errorlevel 1 (
     echo TranAD could not complete. Check the error above and the selected Python environment and device. 1>&2

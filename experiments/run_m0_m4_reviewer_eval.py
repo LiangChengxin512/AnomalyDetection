@@ -47,12 +47,18 @@ def parse_args(argv=None):
     parser.add_argument('--patience', type=int, default=4, help='consecutive epochs without significant improvement')
     parser.add_argument('--rel-delta', type=float, default=0.005, help='minimum relative improvement in validation loss')
     parser.add_argument('--pa-k-list', type=int, nargs='+', default=[20, 50], help='percentage cutoffs for PA%%K')
-    parser.add_argument('--k-select-metric', choices=('pa_f1', 'unadj_f1'), default='pa_f1', help='labeled M4 selection objective')
+    parser.add_argument('--k-select-metric', choices=('unadj_f1', 'pa50_f1', 'pa_f1'), default='unadj_f1', help='labeled M4 selection objective')
     parser.add_argument('--device', choices=('auto', 'cuda', 'mps', 'cpu'), default='auto', help='PyTorch device')
     parser.add_argument('--output-dir', type=Path, default=DEFAULT_OUTPUT, help='directory for metrics, checkpoints and log')
     parser.add_argument('--swat-processed-dir', type=Path, help='custom directory containing SWaT train.npy, test.npy and labels.npy')
     parser.add_argument('--self-check', action='store_true', help='run quick protocol and device checks without training')
+    parser.add_argument('--eval-only', action='store_true', help='require existing checkpoints for every requested group')
+    parser.add_argument('--reuse-ckpt', action='store_true', help='train only groups missing a checkpoint')
+    parser.add_argument('--threshold-mode', choices=('val_calibrated', 'pot_train_only'), default='val_calibrated')
+    parser.add_argument('--univar-quantile', type=float, default=99.0, help='unlabeled fallback percentile')
     args = parser.parse_args(argv)
+    if not 0 < args.univar_quantile < 100:
+        parser.error('--univar-quantile must be between 0 and 100')
 
     for name in ('window_size', 'epochs', 'batch_size', 'min_epochs', 'patience'):
         if getattr(args, name) < 1:
@@ -244,6 +250,33 @@ def train_model(model, data, train_end, args, device, initial_lr, run_dir, mask)
     }
 
 
+def reuse_checkpoint(args, best_path):
+    if args.eval_only and not best_path.is_file():
+        raise FileNotFoundError(f'--eval-only requires an existing checkpoint: {best_path}')
+    return (args.eval_only or args.reuse_ckpt) and best_path.is_file()
+
+
+def load_for_evaluation(model, best_path, device, epochs_max):
+    checkpoint = torch.load(best_path, map_location='cpu', weights_only=True)
+    for key, expected in [('model', model.name), ('window_size', model.n_window), ('n_channels', model.n_feats)]:
+        if checkpoint.get(key, expected) != expected:
+            raise ValueError(f'{best_path}: {key}={checkpoint[key]}, requested {expected}')
+    model.load_state_dict(checkpoint['model_state_dict'])
+    mask = checkpoint.get('continuous_mask')
+    if mask is not None:
+        model.set_continuous_mask(mask)
+    model.to(device).eval()
+    curve = best_path.with_name('loss_curve.csv')
+    history = []
+    if curve.is_file():
+        with curve.open(encoding='utf-8-sig', newline='') as stream:
+            history = list(csv.DictReader(stream))
+    training = dict(actual_epochs_run=len(history), best_epoch=checkpoint['best_epoch'],
+                    early_stopped=bool(history and len(history) != epochs_max and history[-1]['stop_triggered'].lower() == 'true'),
+                    best_val_loss=checkpoint['best_val_loss'], train_time_sec=0.0)
+    return training, mask, checkpoint.get('seed')
+
+
 @torch.no_grad()
 def residuals(model, data, args, device):
     errors = np.empty(data.shape, dtype=np.float32)
@@ -326,31 +359,91 @@ def cumulative_topk(errors, limit=None):
     return np.cumsum(largest_first[:, :limit], axis=1, dtype=np.float64)
 
 
-def select_topk(train_errors, train_end, val_errors, val_labels, metric, dataset):
-    from src.tranad_progressive import _tail_snr
+def unlabeled_train_point_threshold(train_scores, quantile=99.0):
+    from src.spot import SPOT
 
+    fallback, upper = np.percentile(train_scores, [quantile, 99.5])
+    if np.min(train_scores) == np.max(train_scores):
+        return float(fallback)
+    for level in (0.98, 0.95, 0.90):
+        spot = SPOT(q=1e-3)
+        spot.fit(train_scores, np.empty(0))
+        try:
+            spot.initialize(level=level, min_extrema=False, verbose=False)
+        except (ArithmeticError, IndexError, ValueError):
+            continue
+        threshold = spot.extreme_quantile
+        if threshold is not None and np.isfinite(threshold):
+            # Fewer than ten expected q-tail observations makes extrapolation fragile.
+            if len(train_scores) * 1e-3 < 10 and threshold > upper:
+                return float(min(fallback, upper))
+            return float(threshold)
+    return float(fallback)
+
+
+def validation_counts(scores, labels, thresholds, metric):
+    # Sorted lookup gives exact strict-> counts for the whole grid in one pass.
+    def hits(values):
+        return len(values) - np.searchsorted(np.sort(values), thresholds, side='right')
+
+    fp = hits(scores[~labels])
+    tp = hits(scores[labels])
+    if metric != 'unadj_f1':
+        for start, end in anomaly_segments(labels):
+            length = end - start
+            detected = hits(scores[start:end])
+            required = 1 if metric == 'pa_f1' else (length + 1) // 2
+            tp += np.where(detected >= required, length - detected, 0)
+    return tp, fp
+
+
+def select_threshold_on_val(val_scores, val_labels, metric, train_scores=None):
+    candidates = np.quantile(val_scores, np.linspace(.5, .999, 200))
+    reference = np.median(val_scores)
+    if train_scores is not None:
+        train_grid = np.quantile(train_scores, np.linspace(.90, .999, 51))
+        candidates = np.r_[candidates, train_grid]
+        reference = np.median(train_grid)
+    thresholds = np.unique(candidates)
+    tp, fp = validation_counts(val_scores, val_labels, thresholds, metric)
+    f1 = 2 * tp / np.maximum(1, val_labels.sum() + tp + fp)
+    precision = tp / np.maximum(1, tp + fp)
+    index = np.lexsort((thresholds, np.abs(thresholds - reference), -precision, -f1))[0]
+    return float(thresholds[index]), float(f1[index])
+
+
+def select_topk(train_errors, train_end, val_errors, val_labels, metric, dataset,
+                threshold_mode='pot_train_only', quantile=99.0):
     train_sums = cumulative_topk(train_errors)
     val_sums = cumulative_topk(val_errors) if val_errors is not None else None
-    best_value = -math.inf
-    selected = None
+    best_rank = None
     for index in range(train_sums.shape[1]):
         k = index + 1
         train_scores = train_sums[:, index] / k
         threshold = None
         if val_sums is None:
-            objective = _tail_snr(train_scores[:train_end], train_scores[train_end:])
+            from src.tranad_progressive import _tail_snr
+            rank = (_tail_snr(train_scores[:train_end], train_scores[train_end:]),)
         else:
-            threshold = pot_threshold(train_scores, dataset)
             scores = val_sums[:, index] / k
-            pred = standard_pa(scores, val_labels, threshold) if metric == 'pa_f1' else scores > threshold
-            objective = point_metrics(val_labels, pred, 'val')[0]['val_f1']
-        if objective > best_value:
-            best_value = objective
+            if threshold_mode == 'val_calibrated':
+                threshold, objective = select_threshold_on_val(scores, val_labels, metric, train_scores)
+                pred = scores > threshold
+                auc = roc_auc_score(val_labels, scores) if np.unique(val_labels).size == 2 else 0.5
+                rank = (objective, bool(pred.any() and not pred.all()), auc, -np.count_nonzero(pred & ~val_labels))
+            else:
+                threshold = pot_threshold(train_scores, dataset)
+                tp, fp = validation_counts(scores, val_labels, np.array([threshold]), metric)
+                rank = (float(2 * tp[0] / max(1, val_labels.sum() + tp[0] + fp[0])),)
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
             selected = (k, threshold)
     k, threshold = selected
     if threshold is None:
-        threshold = pot_threshold(train_sums[:, k - 1] / k, dataset)
-    return k, threshold, best_value
+        scores = train_sums[:, k-1] / k
+        threshold = (pot_threshold(scores, dataset) if threshold_mode == 'pot_train_only'
+                     else unlabeled_train_point_threshold(scores, quantile))
+    return k, threshold, best_rank[0]
 
 
 def write_csv(path, fields, rows):
@@ -363,15 +456,15 @@ def write_csv(path, fields, rows):
 def write_comparison(output, rows, pa_k_list):
     names = ['unadj_f1', *(f'pa{k}_f1' for k in pa_k_list), 'pa_f1',
              'pa_balanced_accuracy', 'continuous_roc_auc', 'selected_topk']
-    fields = ['dataset', 'split_mode', 'eval_range', 'eval_pos_count', 'source_train_test_identical']
-    fields += [f'{prefix}_{name}' for name in names for prefix in ('M0', 'M4', 'M4_minus_M0')]
+    metadata = ['threshold_mode', 'k_select_metric', 'dataset', 'split_mode', 'eval_range', 'eval_pos_count', 'source_train_test_identical']
+    fields = metadata + [f'{prefix}_{name}' for name in names for prefix in ('M0', 'M4', 'M4_minus_M0')]
     datasets = {}
     for row in rows:
         datasets.setdefault(row['dataset'], {})[row['model']] = row
     comparison = []
     for models in datasets.values():
         reference = next(iter(models.values()))
-        result = {field: reference[field] for field in fields[:5]}
+        result = {field: reference[field] for field in metadata}
         for name in names:
             for model, row in models.items():
                 result[f'{model}_{name}'] = row[name]
@@ -400,11 +493,11 @@ def write_run_log(output, args, device, splits, rows):
             values = [str(value).replace('|', r'\|') for value in info.values()]
             print('| ' + ' | '.join(values) + ' |', file=log)
         print('\n## 已完成的训练和选择\n', file=log)
-        print('| 数据集 | 模型 | 运行轮数 | 最佳轮次 | 早停 | 最佳验证损失 | k* | k 选择模式 | 阈值 |', file=log)
-        print('|---|---|---:|---:|---|---:|---:|---|---:|', file=log)
+        print('| 数据集 | 模型 | 运行轮数 | 最佳轮次 | 早停 | 最佳验证损失 | k* | k 选择模式 | 阈值规则 | 阈值 |', file=log)
+        print('|---|---|---:|---:|---|---:|---:|---|---|---:|', file=log)
         for row in rows:
             print('| {dataset} | {model} | {actual_epochs_run} | {best_epoch} | {early_stopped} | '
-                  '{best_val_loss:.8g} | {selected_topk} | {k_selection_mode} | {threshold:.8g} |'.format(**row), file=log)
+                  '{best_val_loss:.8g} | {selected_topk} | {k_selection_mode} | {threshold_strategy} | {threshold:.8g} |'.format(**row), file=log)
 
 
 def run(args, device):
@@ -418,6 +511,10 @@ def run(args, device):
     if args.swat_processed_dir is not None:
         args.swat_processed_dir = args.swat_processed_dir.resolve()
     output = args.output_dir
+    if args.eval_only:
+        for dataset in args.datasets:
+            for name in args.models:
+                reuse_checkpoint(args, output / dataset / name / 'best.ckpt')
     output.mkdir(parents=True, exist_ok=True)
     rows, splits = [], []
     for dataset in args.datasets:
@@ -450,8 +547,14 @@ def run(args, device):
             run_dir = output / dataset / name
             run_dir.mkdir(parents=True, exist_ok=True)
             model_mask = mask if name == 'M4' else None
-            model = build_model(name, channels, args, device, dtype, model_mask)
-            training = train_model(model, train_tensor, train_end, args, device, lr, run_dir, model_mask)
+            best_path = run_dir / 'best.ckpt'
+            reused = reuse_checkpoint(args, best_path)
+            model = build_model(name, channels, args, 'cpu' if reused else device, dtype, model_mask)
+            seed = args.seed
+            if reused:
+                training, model_mask, seed = load_for_evaluation(model, best_path, device, args.epochs)
+            else:
+                training = train_model(model, train_tensor, train_end, args, device, lr, run_dir, model_mask)
 
             eval_started = perf_counter()
             train_errors = residuals(model, train_tensor, args, device)
@@ -459,11 +562,20 @@ def run(args, device):
             if name == 'M0' or channels == 1:
                 k = channels
                 selection_mode = 'channel_mean' if name == 'M0' else 'fixed_k1'
-                threshold = pot_threshold(train_errors.mean(axis=1, dtype=np.float64), dataset)
+                train_scores = train_errors.mean(axis=1, dtype=np.float64)
+                if args.threshold_mode == 'pot_train_only':
+                    threshold = pot_threshold(train_scores, dataset)
+                elif split:
+                    val_errors = residuals(model, test_tensor[:split], args, device)
+                    threshold, selection_value = select_threshold_on_val(
+                        val_errors.mean(axis=1, dtype=np.float64), labels[:split], args.k_select_metric, train_scores)
+                else:
+                    threshold = unlabeled_train_point_threshold(train_scores, args.univar_quantile)
             else:
                 val_errors = residuals(model, test_tensor[:split], args, device) if split else None
                 k, threshold, selection_value = select_topk(
                     train_errors, train_end, val_errors, labels[:split], args.k_select_metric, dataset,
+                    args.threshold_mode, args.univar_quantile,
                 )
                 selection_mode = args.k_select_metric if split else 'train_tail_snr'
             eval_errors = residuals(model, test_tensor[split:], args, device)
@@ -472,15 +584,19 @@ def run(args, device):
             else:
                 scores = cumulative_topk(eval_errors, k)[:, -1] / k
             metrics = evaluate_scores(scores, labels[split:], threshold, args.pa_k_list)
+            strategy = args.threshold_mode
+            if not split and strategy == 'val_calibrated':
+                strategy = f'train_spot_q1e3_fallback_p{args.univar_quantile:g}'
             row = {
-                **info, 'model': name, 'window_size': args.window_size, 'seed': args.seed,
+                **info, 'model': name, 'window_size': args.window_size, 'seed': seed, 'checkpoint_reused': reused,
                 'batch_size': args.batch_size, 'epochs_max': args.epochs, 'min_epochs': args.min_epochs,
                 'patience': args.patience, 'rel_delta': args.rel_delta, 'lr': lr, 'weight_decay': args.weight_decay,
                 'train_val_ratio': args.train_val_ratio, 'train_fit_range': f'[0,{train_end})',
                 'early_stop_val_range': f'[{train_end},{len(train)})', 'device': str(device), **training,
-                'continuous_channels': '' if model_mask is None else int(model_mask.sum()),
+                'continuous_channels': '' if model_mask is None else int(np.sum(model_mask)),
                 'selected_topk': k, 'k_selection_mode': selection_mode, 'k_selection_value': selection_value,
-                'threshold': threshold, 'threshold_strategy': 'pot_train_only',
+                'threshold': threshold, 'threshold_mode': args.threshold_mode, 'k_select_metric': args.k_select_metric,
+                'threshold_strategy': strategy, 'univar_quantile': args.univar_quantile,
                 'eval_time_sec': perf_counter() - eval_started, **metrics,
             }
             rows.append(row)
@@ -524,8 +640,64 @@ def self_check(device):
     k, threshold, f1 = select_topk(train, 800, val, np.array([False, True, True, False]), 'unadj_f1', 'MBA')
     assert k == 1 and f1 == 1 and threshold == pot_threshold(train[:, 0], 'MBA')
     assert select_topk(train, 800, None, None, 'pa_f1', 'MBA')[0] == 1
+    assert defaults.threshold_mode == 'val_calibrated' and defaults.k_select_metric == 'unadj_f1'
+    assert not defaults.eval_only and not defaults.reuse_ckpt
+    for metric, prefix in [('unadj_f1', 'unadj'), ('pa_f1', 'pa'), ('pa50_f1', 'pa50')]:
+        scores = np.linspace(0, 1, len(labels))
+        tau, objective = select_threshold_on_val(scores, labels, metric, train[:, 0])
+        grid = np.unique(np.r_[np.quantile(scores, np.linspace(.5, .999, 200)),
+                               np.quantile(train[:, 0], np.linspace(.90, .999, 51))])
+        reference = []
+        for candidate in grid:
+            pred = scores > candidate
+            if metric == 'pa_f1':
+                pred = standard_pa(scores, labels, candidate)
+            elif metric == 'pa50_f1':
+                pred = pa_at_percent(pred, segments, 50)
+            reference.append(point_metrics(labels, pred, prefix)[0][metric])
+        assert tau in grid and objective == max(reference) == reference[np.searchsorted(grid, tau)]
+    val_y = np.array([False, True, True, False])
+    k, tau, objective = select_topk(train, 800, val, val_y, 'unadj_f1', 'MBA', 'val_calibrated')
+    chosen_scores = cumulative_topk(val, k)[:, -1] / k
+    assert (tau, objective) == select_threshold_on_val(chosen_scores, val_y, 'unadj_f1', train[:, 0])
+    assert objective == 1
+    assert unlabeled_train_point_threshold(np.ones(12)) == 1
+    assert 0 < unlabeled_train_point_threshold(train[:, 0]) <= np.percentile(train[:, 0], 99.5)
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory() as tmp:
+        best = Path(tmp) / 'best.ckpt'
+        strict = parse_args(['--reuse-ckpt', '--eval-only'])
+        reuse = parse_args(['--reuse-ckpt'])
+        assert not reuse_checkpoint(reuse, best)
+        try:
+            reuse_checkpoint(strict, best)
+        except FileNotFoundError as exc:
+            assert str(best) in str(exc)
+        else:
+            raise AssertionError('Missing checkpoint accepted by --eval-only')
+        model = build_model('M4', 2, defaults, 'cpu', torch.float32, [True, True])
+        weights = model.state_dict()
+        torch.save(dict(model_state_dict=weights, continuous_mask=[True, False], seed=3,
+                        best_epoch=1, best_val_loss=.15), best)
+        original = best.read_bytes()
+        assert reuse_checkpoint(strict, best) and reuse_checkpoint(reuse, best)
+        assert not reuse_checkpoint(defaults, best)
+        param = next(model.parameters())
+        saved_param = param.detach().clone()
+        with torch.no_grad():
+            param.add_(1)
+        metadata, _, seed = load_for_evaluation(model, best, device, 20)
+        assert seed == 3 and metadata['best_epoch'] == 1 and metadata['best_val_loss'] == .15
+        assert torch.equal(saved_param, next(model.parameters()).detach().cpu())
+        assert model.feature_gate.continuous_mask.tolist() == [True, False] and not model.training
+        assert metadata['actual_epochs_run'] == 0 and not metadata['early_stopped']
+        write_csv(best.with_name('loss_curve.csv'), ['epoch', 'stop_triggered'],
+                  [dict(epoch=1, stop_triggered=False), dict(epoch=2, stop_triggered=True)])
+        metadata, _, _ = load_for_evaluation(model, best, device, 20)
+        assert metadata['actual_epochs_run'] == 2 and metadata['early_stopped']
+        assert original == best.read_bytes()
     assert torch.ones(1, device=device).item() == 1
-    print(f'Self-check passed on {device}: CLI, window alignment, splits, early stopping, POT, Top-K and metrics.')
+    print(f'Self-check passed on {device}: CLI, window alignment, splits, early stopping, checkpoint reuse, POT, calibration, Top-K and metrics.')
 
 
 def main():
