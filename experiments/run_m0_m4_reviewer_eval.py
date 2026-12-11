@@ -49,7 +49,7 @@ def parse_args(argv=None):
     parser.add_argument('--pa-k-list', type=int, nargs='+', default=[20, 50], help='percentage cutoffs for PA%%K')
     parser.add_argument('--k-select-metric', choices=('unadj_f1', 'pa50_f1', 'pa_f1'), default='unadj_f1', help='labeled M4 selection objective')
     parser.add_argument('--device', choices=('auto', 'cuda', 'mps', 'cpu'), default='auto', help='PyTorch device')
-    parser.add_argument('--output-dir', type=Path, default=DEFAULT_OUTPUT, help='directory for metrics, checkpoints and log')
+    parser.add_argument('--output-dir', type=Path, help='directory for metrics, checkpoints and log')
     parser.add_argument('--swat-processed-dir', type=Path, help='custom directory containing SWaT train.npy, test.npy and labels.npy')
     parser.add_argument('--self-check', action='store_true', help='run quick protocol and device checks without training')
     parser.add_argument('--eval-only', action='store_true', help='require existing checkpoints for every requested group')
@@ -500,6 +500,20 @@ def write_run_log(output, args, device, splits, rows):
                   '{best_val_loss:.8g} | {selected_topk} | {k_selection_mode} | {threshold_strategy} | {threshold:.8g} |'.format(**row), file=log)
 
 
+def output_directory(args, root):
+    if args.output_dir is not None:
+        return args.output_dir.resolve()
+    preferred = root / DEFAULT_OUTPUT
+    alternate = root / 'experiment_results' / DEFAULT_OUTPUT.name
+    if args.eval_only or args.reuse_ckpt:
+        def count(directory):
+            return sum((directory / ds / model / 'best.ckpt').is_file()
+                       for ds in args.datasets for model in args.models)
+        if count(alternate) > count(preferred):
+            return alternate
+    return preferred
+
+
 def run(args, device):
     from src.constants import lr_d
     from src.device import get_dtype_for_device
@@ -507,7 +521,8 @@ def run(args, device):
     torch.use_deterministic_algorithms(True, warn_only=True)
     torch.backends.cudnn.benchmark = False
     dtype = get_dtype_for_device(device)
-    args.output_dir = args.output_dir.resolve()
+    args.output_dir = output_directory(args, ROOT)
+    print(f'Reviewer output and checkpoints: {args.output_dir}', flush=True)
     if args.swat_processed_dir is not None:
         args.swat_processed_dir = args.swat_processed_dir.resolve()
     output = args.output_dir
@@ -679,6 +694,13 @@ def self_check(device):
         weights = model.state_dict()
         torch.save(dict(model_state_dict=weights, continuous_mask=[True, False], seed=3,
                         best_epoch=1, best_val_loss=.15), best)
+        root = Path(tmp)
+        alternate = root / 'experiment_results' / DEFAULT_OUTPUT.name
+        local_ckpt = alternate / 'MBA' / 'M0' / 'best.ckpt'
+        local_ckpt.parent.mkdir(parents=True)
+        local_ckpt.touch()
+        assert output_directory(strict, root) == alternate
+        assert output_directory(defaults, root) == root / DEFAULT_OUTPUT
         original = best.read_bytes()
         assert reuse_checkpoint(strict, best) and reuse_checkpoint(reuse, best)
         assert not reuse_checkpoint(defaults, best)

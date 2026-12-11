@@ -24,7 +24,7 @@ THRESHOLD_MODE="${THRESHOLD_MODE:-val_calibrated}"
 K_SELECT_METRIC="${K_SELECT_METRIC:-unadj_f1}"
 UNIVAR_QUANTILE="${UNIVAR_QUANTILE:-99.0}"
 SWAT_PROCESSED_DIR="${SWAT_PROCESSED_DIR:-}"
-OUTPUT_DIR="${OUTPUT_DIR:-experiments_results/m0_m4_reviewer_eval}"
+OUTPUT_DIR="${OUTPUT_DIR:-}" # empty: discover the existing checkpoint directory
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
@@ -60,10 +60,13 @@ args=(
     --min-epochs "$MIN_EPOCHS" --patience "$PATIENCE" --rel-delta "$REL_DELTA"
     --pa-k-list "${pa_cutoffs[@]}" --k-select-metric "$K_SELECT_METRIC"
     --threshold-mode "$THRESHOLD_MODE" --univar-quantile "$UNIVAR_QUANTILE"
-    --device "$DEVICE" --output-dir "$OUTPUT_DIR"
+    --device "$DEVICE"
 )
 [[ "$EVAL_ONLY" == 1 ]] && args+=(--eval-only)
 [[ "$REUSE_CKPT" == 1 ]] && args+=(--reuse-ckpt)
+if [[ -n "$OUTPUT_DIR" ]]; then
+    args+=(--output-dir "$OUTPUT_DIR")
+fi
 if [[ -n "$LR" ]]; then
     args+=(--lr "$LR")
 fi
